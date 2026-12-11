@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { calculateWindow, ruleThresholds } from '@/utils/anomaly'
+import { calculateWindow, ruleThresholds, tradingDatesFrom } from '@/utils/anomaly'
 import type { AnomalyStock, PriceRow } from '@/utils/anomaly'
 
 const previousTitle = document.title
@@ -16,9 +16,10 @@ const results = ref<{ symbol: string; code: string; name: string }[]>([])
 const stock = ref<AnomalyStock | null>(null)
 const busy = ref(false)
 const error = ref('')
-const mode = ref('current')
-const change = ref(0)
-const indexChange = ref(0)
+const beijingDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
+const today = ref(beijingDate.format())
+const selectedDay = ref(0)
+const scenarios = ref<{ change: number; indexChange: number }[]>([])
 const ordinaryReset = ref('')
 const severeReset = ref('')
 const eventsUp = ref('')
@@ -27,16 +28,58 @@ const confirmedEvents = ref(false)
 const excluded = ref(false)
 let requestId = 0
 const rules = computed(() => ruleThresholds(stock.value?.board.id ?? 'sh'))
-const prior = computed(() => (stock.value ? (mode.value === 'current' ? stock.value.previousClose : stock.value.price) : 0))
-const candidate = computed(() => Math.round(prior.value * (1 + change.value / 100) * 100) / 100)
-const rows = computed<PriceRow[]>(() => {
-  if (!stock.value || !Number.isFinite(candidate.value) || candidate.value <= 0 || !Number.isFinite(indexChange.value) || indexChange.value <= -100) return []
-  const history = stock.value.rows.map((r) => ({ ...r }))
-  const last = history[history.length - 1]!
-  if (mode.value === 'next') history.push({ date: '9999-12-31', stockClose: candidate.value, indexClose: last.indexClose * (1 + indexChange.value / 100) })
-  else history[history.length - 1] = { ...last, stockClose: candidate.value, indexClose: stock.value.indexPreviousClose * (1 + indexChange.value / 100) }
-  return history
+const dates = computed(() => tradingDatesFrom(today.value, 5))
+const latest = computed(() => stock.value?.rows.slice(-1)[0])
+const quoteDate = computed(() => latest.value?.date ?? '')
+const activeDate = computed(() => dates.value[selectedDay.value]!)
+const usesQuote = computed(() => activeDate.value === quoteDate.value)
+const firstDate = computed(() => dates.value[0]!)
+const lastDate = computed(() => dates.value[dates.value.length - 1]!)
+const missingHistory = computed(() => {
+  if (!quoteDate.value || quoteDate.value === firstDate.value) return false
+  return tradingDatesFrom(quoteDate.value, 2).find((date) => date > quoteDate.value) !== firstDate.value
 })
+const activeScenario = computed(() => scenarios.value[selectedDay.value])
+const change = computed({
+  get: () => activeScenario.value?.change ?? 0,
+  set: (value) => {
+    if (activeScenario.value) activeScenario.value.change = value
+  },
+})
+const indexChange = computed({
+  get: () => activeScenario.value?.indexChange ?? 0,
+  set: (value) => {
+    if (activeScenario.value) activeScenario.value.indexChange = value
+  },
+})
+const scenarioPath = computed(() => {
+  const data = stock.value
+  const last = latest.value
+  const rows: PriceRow[] = []
+  if (!data || !last || missingHistory.value) return { rows, prior: 0 }
+  const history = last.date === firstDate.value ? data.rows.slice(0, -1) : [...data.rows]
+  let stockBase = last.date === firstDate.value ? data.previousClose : last.stockClose
+  let indexBase = last.date === firstDate.value ? data.indexPreviousClose : last.indexClose
+  for (const [day, date] of dates.value.slice(0, selectedDay.value + 1).entries()) {
+    const scenario = scenarios.value[day]
+    if (!scenario || !Number.isFinite(scenario.change) || !Number.isFinite(scenario.indexChange) || scenario.indexChange <= -100) {
+      return { rows, prior: date === activeDate.value ? stockBase : 0 }
+    }
+    const stockClose = Math.round(stockBase * (1 + scenario.change / 100) * 100) / 100
+    const indexClose = indexBase * (1 + scenario.indexChange / 100)
+    if (!Number.isFinite(stockClose) || !Number.isFinite(indexClose) || stockClose <= 0) {
+      return { rows, prior: date === activeDate.value ? stockBase : 0 }
+    }
+    history.push({ date, stockClose, indexClose })
+    if (date === activeDate.value) return { rows: history, prior: stockBase }
+    stockBase = stockClose
+    indexBase = indexClose
+  }
+  return { rows, prior: 0 }
+})
+const prior = computed(() => scenarioPath.value.prior)
+const rows = computed(() => scenarioPath.value.rows)
+const candidate = computed(() => rows.value[rows.value.length - 1]?.stockClose ?? 0)
 const cards = computed(() =>
   [
     { name: '短期异常波动', horizon: 3, positive: rules.value.ordinary, negative: -rules.value.ordinary, reset: ordinaryReset.value, label: '连续 3 个交易日内' },
@@ -46,8 +89,8 @@ const cards = computed(() =>
 )
 const blocked = computed(() => excluded.value || stock.value?.excluded || !rows.value.length)
 const priceLimit = computed(() => stock.value?.board.limit ?? 10)
-const upper = computed(() => (stock.value && mode.value === 'current' && stock.value.upper ? stock.value.upper : Math.round(prior.value * (1 + priceLimit.value / 100) * 100) / 100))
-const lower = computed(() => (stock.value && mode.value === 'current' && stock.value.lower ? stock.value.lower : Math.round(prior.value * (1 - priceLimit.value / 100) * 100) / 100))
+const upper = computed(() => (usesQuote.value && stock.value?.upper ? stock.value.upper : Math.round(prior.value * (1 + priceLimit.value / 100) * 100) / 100))
+const lower = computed(() => (usesQuote.value && stock.value?.lower ? stock.value.lower : Math.round(prior.value * (1 - priceLimit.value / 100) * 100) / 100))
 const quoteChange = computed(() => (stock.value ? (stock.value.price / stock.value.previousClose - 1) * 100 : 0))
 const dailyThreshold = computed(() => (stock.value?.board.id === 'bse' ? 20 : ['star', 'chinext'].includes(stock.value?.board.id ?? '') ? 15 : 7))
 const dailyDeviation = computed(() => (candidate.value / prior.value - 1) * 100 - indexChange.value)
@@ -67,13 +110,10 @@ const chart = computed(() => {
 })
 const eventStatus = computed(() => {
   if (!confirmedEvents.value) return '尚未核对公告，无法确认同向异动次数。'
-  const lastDates = new Set(rows.value.slice(-10).map((r) => r.date))
+  const lastDates = new Set(rows.value.slice(-10).filter((r) => r.date <= quoteDate.value).map((r) => r.date))
   const count = (text: string) => new Set((text.match(/\d{4}-\d{2}-\d{2}/g) ?? []).filter((d) => lastDates.has(d) && (!severeReset.value || d >= severeReset.value))).size
   return `当前窗口内已录入正向 ${count(eventsUp.value)} 次、负向 ${count(eventsDown.value)} 次。达到 ${rules.value.events} 次同向异动构成严重异动；仍需核对公告统计区间。`
 })
-function dateLabel(value: string | undefined) {
-  return value === '9999-12-31' ? '下一交易日' : (value ?? '—')
-}
 function fmt(value: number | undefined | null, digits = 2) {
   return value == null || !Number.isFinite(value) ? '—' : value.toFixed(digits)
 }
@@ -82,7 +122,7 @@ function signed(value: number | undefined | null) {
 }
 function reach(price: number | undefined, direction: 'up' | 'down') {
   if (price == null || price <= 0) return '无有效触发价'
-  if ((direction === 'up' && price > upper.value + 1e-6) || (direction === 'down' && price < lower.value - 1e-6)) return `较行情价${direction === 'up' ? '上涨' : '下跌'} ${fmt(Math.abs((price / (stock.value?.price || candidate.value) - 1) * 100))}%，超出本日涨跌停范围`
+  if ((direction === 'up' && price > upper.value + 1e-6) || (direction === 'down' && price < lower.value - 1e-6)) return '超出所选交易日涨跌停范围'
   if ((direction === 'up' && candidate.value >= price) || (direction === 'down' && candidate.value <= price)) return '当前情景已达数值阈值'
   return direction === 'up' ? `较情景价还需上涨 ${fmt((price / candidate.value - 1) * 100)}%` : `较情景价还需下跌 ${fmt((1 - price / candidate.value) * 100)}%`
 }
@@ -118,7 +158,9 @@ async function load(symbol: string) {
     const body: AnomalyStock = await api(`stock?symbol=${encodeURIComponent(symbol)}`)
     stock.value = body
     results.value = []
-    mode.value = 'current'
+    today.value = beijingDate.format()
+    selectedDay.value = 0
+    scenarios.value = dates.value.map(() => ({ change: 0, indexChange: 0 }))
     ordinaryReset.value = ''
     severeReset.value = ''
     eventsUp.value = ''
@@ -132,19 +174,16 @@ async function load(symbol: string) {
     busy.value = false
   }
 }
-function setMode(value: string) {
-  mode.value = value
-  resetScenario()
-}
 function resetScenario() {
-  if (!stock.value) return
-  change.value = mode.value === 'current' ? Number(quoteChange.value.toFixed(4)) : 0
-  const index = stock.value.rows[stock.value.rows.length - 1]!
-  indexChange.value = mode.value === 'current' ? Number(((index.indexClose / stock.value.indexPreviousClose - 1) * 100).toFixed(4)) : 0
+  const data = stock.value
+  const last = latest.value
+  if (!data || !last) return
+  change.value = usesQuote.value ? Number(quoteChange.value.toFixed(4)) : 0
+  indexChange.value = usesQuote.value ? Number(((last.indexClose / data.indexPreviousClose - 1) * 100).toFixed(4)) : 0
 }
 function setPrice(event: Event) {
   const value = Number((event.target as HTMLInputElement).value)
-  if (Number.isFinite(value) && value > 0) change.value = (value / prior.value - 1) * 100
+  if (prior.value > 0 && Number.isFinite(value) && value > 0) change.value = (value / prior.value - 1) * 100
 }
 </script>
 
@@ -193,23 +232,31 @@ function setPrice(event: Event) {
       <div class="workspace">
         <aside class="scenario-panel">
           <h3><span class="section-number">01</span> 收盘情景</h3>
-          <div class="mode-switch"><button :class="{ active: mode === 'current' }" @click="setMode('current')">行情所在交易日</button><button :class="{ active: mode === 'next' }" @click="setMode('next')">下一交易日</button></div>
-          <p class="muted">{{ mode === 'current' ? stock.rows[stock.rows.length - 1]?.date : '在最后一个行情交易日之后推演' }} · 昨收基准 ¥{{ fmt(prior) }}</p>
+          <div class="mode-switch" role="group" aria-label="选择推演交易日">
+            <button v-for="(date, day) in dates" :key="date" :class="{ active: day === selectedDay }" :aria-pressed="day === selectedDay" :aria-label="date === today ? `${date} 今天` : date" @click="selectedDay = day">
+              {{ date.slice(5) }}
+            </button>
+          </div>
+          <p class="muted">{{ activeDate }}{{ activeDate === today ? '（今天）' : '' }} · 昨收基准 ¥{{ fmt(prior || null) }}</p>
+          <p class="muted">未修改的推演日默认平盘，后一天以前一天的情景收盘为基准。</p>
+          <p v-if="lastDate >= '2028-01-01'" class="muted">2028 年起暂按工作日预排，以交易所休市公告为准。</p>
+          <p v-else-if="lastDate >= '2027-01-01'" class="muted">2027 年日期按法定假期预排，以交易所休市公告为准。</p>
           <label class="field">个股收盘涨跌幅 <span>%</span><input v-model.number="change" type="number" min="-99" max="500" step="0.1" /></label>
           <input v-model.number="change" class="slider" aria-label="个股涨跌幅滑块" type="range" :min="-priceLimit" :max="priceLimit" step="0.1" />
           <div class="quick-buttons"><button @click="change = -priceLimit">跌停</button><button @click="change = 0">平盘</button><button @click="change = priceLimit">涨停</button></div>
           <label class="field">或直接输入收盘价 <span>元</span><input :value="candidate" type="number" min="0.01" step="0.01" @change="setPrice" /></label>
           <label class="field">{{ stock.board.benchmarkName }}收盘涨跌幅 <span>%</span><input v-model.number="indexChange" type="number" min="-99" max="100" step="0.1" /></label>
-          <button class="text-button" @click="resetScenario">恢复行情值 / 下一日平盘假设</button>
+          <button class="text-button" @click="resetScenario">{{ usesQuote ? '恢复当日行情值' : '恢复当日平盘假设' }}</button>
           <div class="scenario-total">
-            <span>情景收盘价</span><strong>¥{{ fmt(candidate) }}</strong
-            ><small>当前涨跌停参考 ¥{{ fmt(lower) }} — ¥{{ fmt(upper) }}</small>
-            <p v-if="candidate > upper || candidate < lower" class="error">此情景超出本日正常涨跌停范围</p>
+            <span>情景收盘价</span><strong>¥{{ fmt(candidate || null) }}</strong
+            ><small v-if="prior">当前涨跌停参考 ¥{{ fmt(lower) }} — ¥{{ fmt(upper) }}</small>
+            <p v-if="candidate && (candidate > upper || candidate < lower)" class="error">此情景超出本日正常涨跌停范围</p>
           </div>
         </aside>
         <section class="calculation-panel">
           <h3><span class="section-number">02</span> 异动触发边界 <small>按 0.01 元报价单位取整</small></h3>
-          <div v-if="blocked" class="error blocked">无有效情景，或该证券处于不纳入异动计算的特殊期间，暂停显示触发结果。</div>
+          <div v-if="missingHistory" class="error blocked">行情只更新到 {{ quoteDate }}，缺少推演所需的交易日数据，请稍后重新查询。</div>
+          <div v-else-if="blocked" class="error blocked">请检查所选日期及之前日期的情景输入，或在下方核对证券的特殊状态。</div>
           <div v-else class="cards">
             <article v-for="c in cards" :key="c.horizon" class="trigger-card">
               <header>
@@ -232,19 +279,19 @@ function setPrice(event: Event) {
                   <span class="rise">↑ 上行触发价</span><strong>¥{{ fmt(c.result.up?.upPrice) }}</strong
                   ><b>当日总涨幅 {{ signed(c.result.up ? (c.result.up.upPrice / prior - 1) * 100 : null) }}</b>
                   <p>{{ reach(c.result.up?.upPrice, 'up') }}</p>
-                  <small>{{ c.result.up?.days }} 日窗口 · {{ dateLabel(c.result.up?.start) }} 起</small>
+                  <small v-if="c.result.up">{{ c.result.up.days }} 日窗口 · {{ c.result.up.start }} 起</small>
                 </div>
                 <div>
                   <span class="fall">↓ 下行触发价</span><strong>¥{{ fmt(c.result.down?.downPrice) }}</strong
                   ><b>当日总涨幅 {{ signed(c.result.down ? (c.result.down.downPrice / prior - 1) * 100 : null) }}</b>
                   <p>{{ reach(c.result.down?.downPrice, 'down') }}</p>
-                  <small>{{ c.result.down?.days }} 日窗口 · {{ dateLabel(c.result.down?.start) }} 起</small>
+                  <small v-if="c.result.down">{{ c.result.down.days }} 日窗口 · {{ c.result.down.start }} 起</small>
                 </div>
               </div>
               <p v-if="!c.reset" class="estimate">未校准公告起算日 · 滚动估算</p>
             </article>
           </div>
-          <div class="other-rules">
+          <div v-if="!blocked" class="other-rules">
             <article>
               <h4>10 日内 {{ rules.events }} 次同向异动</h4>
               <p>{{ eventStatus }}</p>
@@ -262,7 +309,7 @@ function setPrice(event: Event) {
         <h3><span class="section-number">03</span> 公告与特殊状态校准</h3>
         <p class="muted">输入公告明确的重新起算日（通常为公布次一交易日或复牌日）。空白时只提供未经公告重置的滚动测算。</p>
         <div class="calibration-grid">
-          <label>短期异常指标起算日<input v-model="ordinaryReset" type="date" min="2026-07-06" :max="mode === 'current' ? stock.rows[stock.rows.length - 1]?.date : undefined" /></label><label>严重异常指标起算日<input v-model="severeReset" type="date" min="2026-07-06" :max="mode === 'current' ? stock.rows[stock.rows.length - 1]?.date : undefined" /></label
+          <label>短期异常指标起算日<input v-model="ordinaryReset" type="date" min="2026-07-06" :max="lastDate" /></label><label>严重异常指标起算日<input v-model="severeReset" type="date" min="2026-07-06" :max="lastDate" /></label
           ><label>已公告正向异动日期<textarea v-model="eventsUp" placeholder="2026-10-29, 2026-11-02" /></label><label>已公告负向异动日期<textarea v-model="eventsDown" placeholder="按 YYYY-MM-DD 输入，逗号分隔" /></label>
         </div>
         <label class="check"><input v-model="confirmedEvents" type="checkbox" />我已核对当前窗口内的全部异动公告（空白代表没有公告）</label><label class="check"><input v-model="excluded" type="checkbox" />处于无涨跌幅限制 / 退市整理等不纳入异动计算的期间</label>
@@ -304,7 +351,7 @@ function setPrice(event: Event) {
     <section v-else-if="!busy" class="empty-state">
       <div class="empty-mark">Δ</div>
       <h2>先选一只股票，查看它距离异动还有多远。</h2>
-      <p>输入名称或六位代码，即可加载真实行情。支持当前收盘情景和下一交易日推演。</p>
+      <p>输入名称或六位代码，推演从今天起的 5 个交易日。今天休市时从下一交易日开始。</p>
       <div class="empty-grid">
         <span><b>03</b>短期异常波动</span><span><b>10</b>严重异常波动</span><span><b>30</b>严重异常波动</span>
       </div>
@@ -551,7 +598,8 @@ h3 {
   padding: 22px;
 }
 .mode-switch {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   background: #f0f3f8;
   border-radius: 6px;
   padding: 3px;
@@ -562,7 +610,6 @@ h3 {
   background: transparent;
   color: var(--muted);
   padding: 9px 4px;
-  flex: 1;
   border-radius: 4px;
 }
 .mode-switch button.active {

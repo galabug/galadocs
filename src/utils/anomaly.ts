@@ -3,6 +3,39 @@ export interface PriceRow {
   stockClose: number
   indexClose: number
 }
+
+// 2026 年以上交所公告为准。2027 年先按国务院放假安排推算，待交易所确认。
+const MARKET_CLOSURES = [
+  ['2026-01-01', '2026-01-03'],
+  ['2026-02-15', '2026-02-23'],
+  ['2026-04-04', '2026-04-06'],
+  ['2026-05-01', '2026-05-05'],
+  ['2026-06-19', '2026-06-21'],
+  ['2026-09-25', '2026-09-27'],
+  ['2026-10-01', '2026-10-07'],
+  ['2027-01-01', '2027-01-03'],
+  ['2027-02-05', '2027-02-13'],
+  ['2027-04-03', '2027-04-05'],
+  ['2027-05-01', '2027-05-05'],
+  ['2027-06-09', '2027-06-09'],
+  ['2027-09-15', '2027-09-15'],
+  ['2027-10-01', '2027-10-07'],
+] as const
+
+export function tradingDatesFrom(start: string, count: number): string[] {
+  const dates: string[] = []
+  const day = new Date(`${start}T00:00:00Z`)
+  while (dates.length < count) {
+    const weekday = day.getUTCDay()
+    const date = day.toISOString().slice(0, 10)
+    if (weekday !== 0 && weekday !== 6 && !MARKET_CLOSURES.some(([from, to]) => from <= date && date <= to)) {
+      dates.push(date)
+    }
+    day.setUTCDate(day.getUTCDate() + 1)
+  }
+  return dates
+}
+
 export interface AnomalyStock {
   symbol: string
   code: string
